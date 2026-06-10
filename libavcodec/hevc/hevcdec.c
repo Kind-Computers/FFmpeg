@@ -3242,6 +3242,57 @@ static int slice_job_worker(AVCodecContext *avctx, void *arg, int jobnr, int thr
 }
 
 /**
+ * One CTB row of the deferred filter pass. Mirrors the WPP row schedule:
+ * ff_hevc_hls_filters() at loop position (x, row) filters CTB (x-1, row-1),
+ * and the SHIFT_CTB_WPP lag on the row above reproduces exactly the
+ * neighbor-completion pattern of the serial raster schedule (the same
+ * argument WPP's inline filtering relies on).
+ */
+static int filter_row_worker(AVCodecContext *avctx, void *arg, int jobnr, int threadnr)
+{
+    HEVCContext *s = avctx->priv_data;
+    HEVCLocalContext *lc = &s->local_ctx[threadnr];
+    const HEVCLayerContext *l = &s->layers[s->cur_layer];
+    const HEVCPPS *pps = s->pps;
+    const HEVCSPS *sps = pps->sps;
+    int ctb_size = 1 << sps->log2_ctb_size;
+    int row      = jobnr;
+    int y_ctb    = row << sps->log2_ctb_size;
+    int seg_i    = 0;
+    int progress = 0;
+
+    for (int x = 0; x < sps->ctb_width; x++) {
+        int rs    = row * sps->ctb_width + x; /* no tiles: ts == rs */
+        int x_ctb = x << sps->log2_ctb_size;
+
+        if (row)
+            ff_thread_progress_await(&s->wpp_progress[row - 1],
+                                     progress + SHIFT_CTB_WPP + 1);
+
+        while (seg_i + 1 < s->nb_defer_segs &&
+               rs >= s->defer_segs[seg_i].ctb_end_ts)
+            seg_i++;
+        lc->sh = &s->defer_segs[seg_i].sh;
+
+        if (l->tab_slice_address[rs] != -1)
+            ff_hevc_hls_filters(lc, l, pps, x_ctb, y_ctb, ctb_size);
+
+        ff_thread_progress_report(&s->wpp_progress[row], ++progress);
+    }
+
+    if (row == sps->ctb_height - 1) {
+        int last  = sps->ctb_size - 1;
+        int x_ctb = (last % sps->ctb_width) << sps->log2_ctb_size;
+
+        if (l->tab_slice_address[last] != -1)
+            ff_hevc_hls_filter(lc, l, pps, x_ctb, y_ctb, ctb_size);
+    }
+
+    ff_thread_progress_report(&s->wpp_progress[row], INT_MAX);
+    return 0;
+}
+
+/**
  * Replay the serial decoder's in-loop filter schedule over the whole frame
  * (bit-exact: deblock/SAO are driven by per-CTB tables, and the serial
  * inline calls at CTB (x,y) always used the header of the slice that owns
@@ -3309,9 +3360,19 @@ static void filter_deferred_frame(HEVCContext *s)
         }
     }
 
-    /* pass 2: the filter schedule itself -- over the batch's segment ranges
-     * only (a packet with slices of multiple pictures flushes in several
-     * batches; earlier batches' regions are already filtered) */
+    /* pass 2: the filter schedule itself. The common case (one batch
+     * covering the whole frame) runs as a row-wavefront across the slice
+     * threads; partial batches (multi-picture packets) replay serially
+     * over their segment ranges only. */
+    if (s->defer_segs[0].ctb_start_ts == 0 &&
+        s->defer_segs[s->nb_defer_segs - 1].ctb_end_ts == sps->ctb_size &&
+        s->avctx->thread_count > 1 && sps->ctb_height > 1 &&
+        wpp_progress_init(s, sps->ctb_height) >= 0) {
+        s->avctx->execute2(s->avctx, filter_row_worker, NULL, NULL,
+                           sps->ctb_height);
+        return;
+    }
+
     for (seg_i = 0; seg_i < s->nb_defer_segs; seg_i++) {
         const HEVCSliceSegment *seg = &s->defer_segs[seg_i];
 
