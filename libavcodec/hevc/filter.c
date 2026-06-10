@@ -767,6 +767,13 @@ void ff_hevc_deblocking_boundary_strengths(HEVCLocalContext *lc, const HEVCLayer
           (y0 % (1 << sps->log2_ctb_size)) == 0)))
         boundary_upper = 0;
 
+    /* parallel slice decoding: the above slice's tab_mvf/cbf_luma may still
+     * be in flight -- the post-pass recomputes this edge from final tables */
+    if (boundary_upper && lc->defer_cross_slice_bs &&
+        lc->boundary_flags & BOUNDARY_UPPER_SLICE &&
+        (y0 % (1 << sps->log2_ctb_size)) == 0)
+        boundary_upper = 0;
+
     if (boundary_upper) {
         const RefPicList *rpl_top = (lc->boundary_flags & BOUNDARY_UPPER_SLICE) ?
                                     ff_hevc_get_ref_list(s->cur_frame, x0, y0 - 1) :
@@ -803,6 +810,12 @@ void ff_hevc_deblocking_boundary_strengths(HEVCLocalContext *lc, const HEVCLayer
          (!pps->loop_filter_across_tiles_enabled_flag &&
           lc->boundary_flags & BOUNDARY_LEFT_TILE &&
           (x0 % (1 << sps->log2_ctb_size)) == 0)))
+        boundary_left = 0;
+
+    /* see the matching defer_cross_slice_bs case above */
+    if (boundary_left && lc->defer_cross_slice_bs &&
+        lc->boundary_flags & BOUNDARY_LEFT_SLICE &&
+        (x0 % (1 << sps->log2_ctb_size)) == 0)
         boundary_left = 0;
 
     if (boundary_left) {
@@ -863,6 +876,70 @@ void ff_hevc_deblocking_boundary_strengths(HEVCLocalContext *lc, const HEVCLayer
                 bs = boundary_strength(lc, curr, left, rpl);
                 l->vertical_bs[((x0 + i) + (y0 + j) * l->bs_width) >> 2] = bs;
             }
+        }
+    }
+}
+
+void ff_hevc_deferred_slice_bs(const HEVCLocalContext *lc, const HEVCLayerContext *l,
+                               const HEVCPPS *pps,
+                               int x0, int y0, int len, int vertical)
+{
+    const HEVCSPS *const sps = pps->sps;
+    const HEVCContext *s = lc->parent;
+    const MvField *tab_mvf = s->cur_frame->tab_mvf;
+    int log2_min_pu_size = sps->log2_min_pu_size;
+    int log2_min_tu_size = sps->log2_min_tb_size;
+    int min_pu_width     = sps->min_pu_width;
+    int min_tu_width     = sps->min_tb_width;
+    int i, bs;
+
+    if (!vertical) {
+        /* horizontal edge at row y0 (the slice's top), x0..x0+len */
+        const RefPicList *rpl_top = ff_hevc_get_ref_list(s->cur_frame, x0, y0 - 1);
+        int yp_pu = (y0 - 1) >> log2_min_pu_size;
+        int yq_pu =  y0      >> log2_min_pu_size;
+        int yp_tu = (y0 - 1) >> log2_min_tu_size;
+        int yq_tu =  y0      >> log2_min_tu_size;
+
+        for (i = 0; i < len; i += 4) {
+            int x_pu = (x0 + i) >> log2_min_pu_size;
+            int x_tu = (x0 + i) >> log2_min_tu_size;
+            const MvField *top  = &tab_mvf[yp_pu * min_pu_width + x_pu];
+            const MvField *curr = &tab_mvf[yq_pu * min_pu_width + x_pu];
+            uint8_t top_cbf_luma  = l->cbf_luma[yp_tu * min_tu_width + x_tu];
+            uint8_t curr_cbf_luma = l->cbf_luma[yq_tu * min_tu_width + x_tu];
+
+            if (curr->pred_flag == PF_INTRA || top->pred_flag == PF_INTRA)
+                bs = 2;
+            else if (curr_cbf_luma || top_cbf_luma)
+                bs = 1;
+            else
+                bs = boundary_strength(lc, curr, top, rpl_top);
+            l->horizontal_bs[((x0 + i) + y0 * l->bs_width) >> 2] = bs;
+        }
+    } else {
+        /* vertical edge at column x0 (a mid-row slice start), y0..y0+len */
+        const RefPicList *rpl_left = ff_hevc_get_ref_list(s->cur_frame, x0 - 1, y0);
+        int xp_pu = (x0 - 1) >> log2_min_pu_size;
+        int xq_pu =  x0      >> log2_min_pu_size;
+        int xp_tu = (x0 - 1) >> log2_min_tu_size;
+        int xq_tu =  x0      >> log2_min_tu_size;
+
+        for (i = 0; i < len; i += 4) {
+            int y_pu = (y0 + i) >> log2_min_pu_size;
+            int y_tu = (y0 + i) >> log2_min_tu_size;
+            const MvField *left = &tab_mvf[y_pu * min_pu_width + xp_pu];
+            const MvField *curr = &tab_mvf[y_pu * min_pu_width + xq_pu];
+            uint8_t left_cbf_luma = l->cbf_luma[y_tu * min_tu_width + xp_tu];
+            uint8_t curr_cbf_luma = l->cbf_luma[y_tu * min_tu_width + xq_tu];
+
+            if (curr->pred_flag == PF_INTRA || left->pred_flag == PF_INTRA)
+                bs = 2;
+            else if (curr_cbf_luma || left_cbf_luma)
+                bs = 1;
+            else
+                bs = boundary_strength(lc, curr, left, rpl_left);
+            l->vertical_bs[(x0 + (y0 + i) * l->bs_width) >> 2] = bs;
         }
     }
 }

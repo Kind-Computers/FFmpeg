@@ -2919,6 +2919,36 @@ static int wpp_progress_init(HEVCContext *s, unsigned count)
     return 0;
 }
 
+static int ensure_local_ctx(HEVCContext *s, unsigned count)
+{
+    HEVCLocalContext *tmp;
+
+    if (count <= s->nb_local_ctx)
+        return 0;
+
+    tmp = av_malloc_array(count, sizeof(*s->local_ctx));
+    if (!tmp)
+        return AVERROR(ENOMEM);
+
+    memcpy(tmp, s->local_ctx, sizeof(*s->local_ctx) * s->nb_local_ctx);
+    av_free(s->local_ctx);
+    s->local_ctx = tmp;
+
+    for (unsigned i = s->nb_local_ctx; i < count; i++) {
+        tmp = &s->local_ctx[i];
+
+        memset(tmp, 0, sizeof(*tmp));
+
+        tmp->logctx             = s->avctx;
+        tmp->parent             = s;
+        tmp->common_cabac_state = &s->cabac;
+        tmp->sh                 = &s->sh;
+    }
+
+    s->nb_local_ctx = count;
+    return 0;
+}
+
 static int hls_slice_data_wpp(HEVCContext *s, const H2645NAL *nal)
 {
     const HEVCPPS *const pps = s->pps;
@@ -2938,29 +2968,9 @@ static int hls_slice_data_wpp(HEVCContext *s, const H2645NAL *nal)
         return AVERROR_INVALIDDATA;
     }
 
-    if (s->avctx->thread_count > s->nb_local_ctx) {
-        HEVCLocalContext *tmp = av_malloc_array(s->avctx->thread_count, sizeof(*s->local_ctx));
-
-        if (!tmp)
-            return AVERROR(ENOMEM);
-
-        memcpy(tmp, s->local_ctx, sizeof(*s->local_ctx) * s->nb_local_ctx);
-        av_free(s->local_ctx);
-        s->local_ctx = tmp;
-
-        for (unsigned i = s->nb_local_ctx; i < s->avctx->thread_count; i++) {
-            tmp = &s->local_ctx[i];
-
-            memset(tmp, 0, sizeof(*tmp));
-
-            tmp->logctx             = s->avctx;
-            tmp->parent             = s;
-            tmp->common_cabac_state = &s->cabac;
-            tmp->sh                 = &s->sh;
-        }
-
-        s->nb_local_ctx = s->avctx->thread_count;
-    }
+    res = ensure_local_ctx(s, s->avctx->thread_count);
+    if (res < 0)
+        return res;
 
     offset = s->sh.data_offset;
 
@@ -3025,6 +3035,380 @@ static int hls_slice_data_wpp(HEVCContext *s, const H2645NAL *nal)
     return res;
 }
 
+static void free_deferred_slices(HEVCContext *s)
+{
+    for (int i = 0; i < s->nb_defer_segs; i++) {
+        SliceHeader *sh = &s->defer_segs[i].sh;
+        av_freep(&sh->entry_point_offset);
+        av_freep(&sh->offset);
+        av_freep(&sh->size);
+    }
+    s->nb_defer_segs  = 0;
+    s->nb_slice_jobs  = 0;
+}
+
+static int flush_slice_jobs(HEVCContext *s);
+
+/**
+ * Record the current slice segment (header already parsed into s->sh, RPLs
+ * built) for deferred decoding instead of decoding its data now.
+ */
+static int defer_slice_segment(HEVCContext *s, unsigned nal_idx)
+{
+    const HEVCPPS *pps = s->pps;
+    int start_ts = pps->ctb_addr_rs_to_ts[s->sh.slice_ctb_addr_rs];
+    HEVCSliceSegment *seg;
+    int ret;
+
+    if (s->nb_defer_segs) {
+        HEVCSliceSegment *prev = &s->defer_segs[s->nb_defer_segs - 1];
+
+        if (prev->ctb_start_ts >= start_ts &&
+            !s->sh.dependent_slice_segment_flag) {
+            /* Slice addresses went backwards: the packet carries slices of
+             * more than one coded picture (or is corrupt). Decode what was
+             * collected so far and keep going, preserving the serial
+             * decoder's arrival-order writes to the frame. */
+            ret = flush_slice_jobs(s);
+            if (ret < 0)
+                return ret;
+        } else if (prev->ctb_start_ts >= start_ts) {
+            av_log(s->avctx, AV_LOG_ERROR,
+                   "Non-monotonic dependent slice segment address\n");
+            return AVERROR_INVALIDDATA;
+        } else {
+            /* the header-phase equivalent of the serial path's
+             * tab_slice_address[prev_rs] check */
+            if (s->sh.dependent_slice_segment_flag &&
+                prev->sh.slice_addr != s->sh.slice_addr) {
+                av_log(s->avctx, AV_LOG_ERROR, "Previous slice segment missing\n");
+                return AVERROR_INVALIDDATA;
+            }
+            prev->ctb_end_ts = start_ts;
+        }
+    }
+    if (!s->nb_defer_segs && s->sh.dependent_slice_segment_flag) {
+        av_log(s->avctx, AV_LOG_ERROR, "Previous slice segment missing\n");
+        return AVERROR_INVALIDDATA;
+    }
+
+    if (s->nb_defer_segs >= s->alloc_defer_segs) {
+        int new_alloc = FFMAX(2 * s->alloc_defer_segs, 16);
+        ret = av_reallocp_array(&s->defer_segs, new_alloc, sizeof(*s->defer_segs));
+        if (ret < 0) {
+            s->nb_defer_segs = s->nb_slice_jobs = s->alloc_defer_segs = 0;
+            return ret;
+        }
+        s->alloc_defer_segs = new_alloc;
+    }
+
+    seg = &s->defer_segs[s->nb_defer_segs];
+    seg->sh = s->sh;
+    if (seg->sh.short_term_rps == &s->sh.slice_rps)
+        seg->sh.short_term_rps = &seg->sh.slice_rps;
+    /* the snapshot takes ownership of the entry point arrays; the next
+     * header parse allocates fresh ones */
+    s->sh.entry_point_offset = NULL;
+    s->sh.offset             = NULL;
+    s->sh.size               = NULL;
+    seg->nal_idx      = nal_idx;
+    seg->ctb_start_ts = start_ts;
+    seg->ctb_end_ts   = pps->sps->ctb_size; /* until the next segment arrives */
+    s->nb_defer_segs++;
+
+    if (!seg->sh.dependent_slice_segment_flag) {
+        HEVCSliceJob *job;
+
+        if (s->nb_slice_jobs >= s->alloc_slice_jobs) {
+            int new_alloc = FFMAX(2 * s->alloc_slice_jobs, 16);
+            ret = av_reallocp_array(&s->slice_jobs, new_alloc, sizeof(*s->slice_jobs));
+            if (ret < 0) {
+                s->nb_defer_segs = s->nb_slice_jobs = s->alloc_slice_jobs = 0;
+                return ret;
+            }
+            s->alloc_slice_jobs = new_alloc;
+        }
+
+        job = &s->slice_jobs[s->nb_slice_jobs++];
+        job->seg_start      = s->nb_defer_segs - 1;
+        job->nb_segs        = 1;
+        job->rpl            = s->cur_frame->refPicList;
+        job->collocated_ref = s->collocated_ref;
+        job->ret            = 0;
+    } else {
+        s->slice_jobs[s->nb_slice_jobs - 1].nb_segs++;
+    }
+
+    return 0;
+}
+
+/**
+ * hls_decode_entry for one deferred slice segment: bounded by the next
+ * segment's start, and with in-loop filtering deferred to the post-pass.
+ */
+static int decode_segment_data(HEVCContext *s, const HEVCLayerContext *l,
+                               HEVCLocalContext *lc, const HEVCSliceSegment *seg)
+{
+    const HEVCPPS   *const pps = s->pps;
+    const HEVCSPS   *const sps = pps->sps;
+    const H2645NAL  *nal = &s->pkt.nals[seg->nal_idx];
+    GetBitContext     gb = nal->gb;
+    const uint8_t *slice_data = gb.buffer + seg->sh.data_offset;
+    const size_t   slice_size = get_bits_bytesize(&gb, 1) - seg->sh.data_offset;
+    int more_data   = 1;
+    int ctb_addr_ts = seg->ctb_start_ts;
+    int ret;
+
+    while (more_data && ctb_addr_ts < seg->ctb_end_ts) {
+        int ctb_addr_rs = pps->ctb_addr_ts_to_rs[ctb_addr_ts];
+        int x_ctb = (ctb_addr_rs % sps->ctb_width) << sps->log2_ctb_size;
+        int y_ctb = (ctb_addr_rs / sps->ctb_width) << sps->log2_ctb_size;
+
+        hls_decode_neighbour(lc, l, pps, sps, x_ctb, y_ctb, ctb_addr_ts);
+
+        ret = ff_hevc_cabac_init(lc, pps, ctb_addr_ts, slice_data, slice_size, 0);
+        if (ret < 0) {
+            l->tab_slice_address[ctb_addr_rs] = -1;
+            return ret;
+        }
+
+        hls_sao_param(lc, l, pps, sps,
+                      x_ctb >> sps->log2_ctb_size, y_ctb >> sps->log2_ctb_size);
+
+        l->deblock[ctb_addr_rs].beta_offset = lc->sh->beta_offset;
+        l->deblock[ctb_addr_rs].tc_offset   = lc->sh->tc_offset;
+        l->filter_slice_edges[ctb_addr_rs]  = lc->sh->slice_loop_filter_across_slices_enabled_flag;
+
+        more_data = hls_coding_quadtree(lc, l, pps, sps, x_ctb, y_ctb, sps->log2_ctb_size, 0);
+        if (more_data < 0) {
+            l->tab_slice_address[ctb_addr_rs] = -1;
+            return more_data;
+        }
+
+        ctb_addr_ts++;
+        ff_hevc_save_states(lc, pps, ctb_addr_ts);
+        /* no inline ff_hevc_hls_filters() -- filtering runs after all jobs */
+    }
+
+    if (more_data && ctb_addr_ts >= seg->ctb_end_ts &&
+        seg->ctb_end_ts < sps->ctb_size) {
+        /* no end_of_slice flag before the next segment's first CTB: the
+         * serial decoder would run over the next slice's CTBs here; with
+         * concurrent jobs that region is owned by another thread, so error
+         * out instead (only reachable on invalid bitstreams) */
+        av_log(s->avctx, AV_LOG_ERROR,
+               "Slice segment overruns its CTB bounds (%d)\n", seg->ctb_end_ts);
+        l->tab_slice_address[pps->ctb_addr_ts_to_rs[seg->ctb_end_ts - 1]] = -1;
+        return AVERROR_INVALIDDATA;
+    }
+
+    return 0;
+}
+
+static int slice_job_worker(AVCodecContext *avctx, void *arg, int jobnr, int threadnr)
+{
+    HEVCContext *s = avctx->priv_data;
+    HEVCLocalContext *lc = &s->local_ctx[threadnr];
+    const HEVCLayerContext *l = &s->layers[s->cur_layer];
+    const HEVCPPS *pps = s->pps;
+    HEVCSliceJob *job = &s->slice_jobs[jobnr];
+
+    lc->rpl                 = job->rpl;
+    lc->collocated_ref      = job->collocated_ref;
+    lc->common_cabac_state  = &job->cabac;
+    lc->defer_cross_slice_bs = 1;
+
+    for (int i = 0; i < job->nb_segs; i++) {
+        const HEVCSliceSegment *seg = &s->defer_segs[job->seg_start + i];
+        int ret;
+
+        lc->sh             = &seg->sh;
+        lc->first_qp_group = !seg->sh.dependent_slice_segment_flag;
+        if (!pps->cu_qp_delta_enabled_flag)
+            lc->qp_y = seg->sh.slice_qp;
+        lc->tu.cu_qp_offset_cb = 0;
+        lc->tu.cu_qp_offset_cr = 0;
+
+        ret = decode_segment_data(s, l, lc, seg);
+        if (ret < 0) {
+            job->ret = ret;
+            break;
+        }
+    }
+
+    lc->defer_cross_slice_bs = 0;
+    lc->common_cabac_state   = &s->cabac;
+    return 0;
+}
+
+/**
+ * Replay the serial decoder's in-loop filter schedule over the whole frame
+ * (bit-exact: deblock/SAO are driven by per-CTB tables, and the serial
+ * inline calls at CTB (x,y) always used the header of the slice that owns
+ * (x,y) for their skip decisions), after recomputing the boundary
+ * strengths on slice-crossing edges that the jobs had to skip.
+ */
+static void filter_deferred_frame(HEVCContext *s)
+{
+    HEVCLayerContext *l = &s->layers[s->cur_layer];
+    const HEVCPPS *pps = s->pps;
+    const HEVCSPS *sps = pps->sps;
+    HEVCLocalContext *lc = &s->local_ctx[0];
+    int ctb_size = 1 << sps->log2_ctb_size;
+    int seg_i = 0;
+    int last_x_ctb = 0, last_y_ctb = 0;
+
+    /* pass 1: slice-crossing boundary strengths (final tables now) */
+    for (int j = 0; j < s->nb_slice_jobs; j++) {
+        const HEVCSliceJob *job = &s->slice_jobs[j];
+
+        lc->rpl = job->rpl;
+        for (int i = 0; i < job->nb_segs; i++) {
+            const HEVCSliceSegment *seg = &s->defer_segs[job->seg_start + i];
+            int rs = pps->ctb_addr_ts_to_rs[seg->ctb_start_ts];
+            int row_end_ts;
+
+            lc->sh = &seg->sh;
+            if (seg->sh.disable_deblocking_filter_flag ||
+                !seg->sh.slice_loop_filter_across_slices_enabled_flag)
+                continue; /* the serial path computes nothing here either */
+
+            /* cross-slice top edges can only exist on the segment's first
+             * ctb_width CTBs (in slice-raster order -- for a mid-row slice
+             * start they wrap onto the next picture row); the per-CTB
+             * ownership check below selects the actual boundary CTBs */
+            row_end_ts = FFMIN(seg->ctb_end_ts,
+                               seg->ctb_start_ts + sps->ctb_width);
+            for (int ts = seg->ctb_start_ts; ts < row_end_ts; ts++) {
+                int crs    = pps->ctb_addr_ts_to_rs[ts];
+                int x_ctb  = (crs % sps->ctb_width) << sps->log2_ctb_size;
+                int y_ctb  = (crs / sps->ctb_width) << sps->log2_ctb_size;
+                int width;
+
+                if (crs < sps->ctb_width ||
+                    l->tab_slice_address[crs] == -1 ||
+                    l->tab_slice_address[crs - sps->ctb_width] == -1 ||
+                    l->tab_slice_address[crs] ==
+                    l->tab_slice_address[crs - sps->ctb_width])
+                    continue;
+
+                width = FFMIN(ctb_size, sps->width - x_ctb);
+                ff_hevc_deferred_slice_bs(lc, l, pps, x_ctb, y_ctb, width, 0);
+            }
+
+            /* left edge of a mid-row segment start */
+            if (rs % sps->ctb_width &&
+                l->tab_slice_address[rs] != -1 &&
+                l->tab_slice_address[rs - 1] != -1 &&
+                l->tab_slice_address[rs] != l->tab_slice_address[rs - 1]) {
+                int x_ctb  = (rs % sps->ctb_width) << sps->log2_ctb_size;
+                int y_ctb  = (rs / sps->ctb_width) << sps->log2_ctb_size;
+                int height = FFMIN(ctb_size, sps->height - y_ctb);
+                ff_hevc_deferred_slice_bs(lc, l, pps, x_ctb, y_ctb, height, 1);
+            }
+        }
+    }
+
+    /* pass 2: the filter schedule itself -- over the batch's segment ranges
+     * only (a packet with slices of multiple pictures flushes in several
+     * batches; earlier batches' regions are already filtered) */
+    for (seg_i = 0; seg_i < s->nb_defer_segs; seg_i++) {
+        const HEVCSliceSegment *seg = &s->defer_segs[seg_i];
+
+        lc->sh = &seg->sh;
+        for (int ts = seg->ctb_start_ts; ts < seg->ctb_end_ts; ts++) {
+            int rs    = pps->ctb_addr_ts_to_rs[ts];
+            int x_ctb = (rs % sps->ctb_width) << sps->log2_ctb_size;
+            int y_ctb = (rs / sps->ctb_width) << sps->log2_ctb_size;
+
+            if (l->tab_slice_address[rs] == -1)
+                continue;
+
+            ff_hevc_hls_filters(lc, l, pps, x_ctb, y_ctb, ctb_size);
+            last_x_ctb = x_ctb;
+            last_y_ctb = y_ctb;
+        }
+    }
+
+    if (s->defer_segs[s->nb_defer_segs - 1].ctb_end_ts == sps->ctb_size &&
+        last_x_ctb + ctb_size >= sps->width &&
+        last_y_ctb + ctb_size >= sps->height &&
+        l->tab_slice_address[pps->ctb_addr_ts_to_rs[sps->ctb_size - 1]] != -1)
+        ff_hevc_hls_filter(lc, l, pps, last_x_ctb, last_y_ctb, ctb_size);
+}
+
+/**
+ * Decode all deferred slice segments of the AU. With a single independent
+ * slice this falls back to the regular serial paths (preserving WPP row
+ * parallelism); otherwise the jobs run concurrently and a serial filter
+ * post-pass follows.
+ */
+static int flush_slice_jobs(HEVCContext *s)
+{
+    const HEVCPPS *pps = s->pps;
+    int ret = 0;
+
+    if (!s->nb_defer_segs)
+        return 0;
+
+    if (s->nb_slice_jobs == 1) {
+        /* single independent slice: run the regular serial/WPP paths,
+         * segment by segment, restoring each snapshot into s->sh */
+        for (int i = 0; i < s->nb_defer_segs && ret >= 0; i++) {
+            HEVCSliceSegment *seg = &s->defer_segs[i];
+            const H2645NAL *nal = &s->pkt.nals[seg->nal_idx];
+
+            /* hand the entry point arrays back to s->sh (freeing what the
+             * last header parse left there) */
+            av_freep(&s->sh.entry_point_offset);
+            av_freep(&s->sh.offset);
+            av_freep(&s->sh.size);
+            s->sh = seg->sh;
+            if (seg->sh.short_term_rps == &seg->sh.slice_rps)
+                s->sh.short_term_rps = &s->sh.slice_rps;
+            seg->sh.entry_point_offset = NULL;
+            seg->sh.offset             = NULL;
+            seg->sh.size               = NULL;
+
+            s->local_ctx[0].first_qp_group = !s->sh.dependent_slice_segment_flag;
+            if (!pps->cu_qp_delta_enabled_flag)
+                s->local_ctx[0].qp_y = s->sh.slice_qp;
+            s->local_ctx[0].tu.cu_qp_offset_cb = 0;
+            s->local_ctx[0].tu.cu_qp_offset_cr = 0;
+            s->local_ctx[0].sh             = &s->sh;
+            s->local_ctx[0].rpl            = s->slice_jobs[0].rpl;
+            s->local_ctx[0].collocated_ref = s->slice_jobs[0].collocated_ref;
+
+            if (s->avctx->active_thread_type == FF_THREAD_SLICE &&
+                s->sh.num_entry_point_offsets > 0                &&
+                pps->num_tile_rows == 1 && pps->num_tile_columns == 1) {
+                ret = hls_slice_data_wpp(s, nal);
+            } else {
+                GetBitContext gb = nal->gb;
+                ret = hls_decode_entry(s, &gb);
+            }
+        }
+        ret = ret < 0 ? ret : 0;
+    } else {
+        ret = ensure_local_ctx(s, s->avctx->thread_count);
+        if (ret >= 0) {
+            s->avctx->execute2(s->avctx, slice_job_worker, NULL, NULL,
+                               s->nb_slice_jobs);
+
+            filter_deferred_frame(s);
+
+            for (int j = 0; j < s->nb_slice_jobs; j++)
+                if (s->slice_jobs[j].ret < 0) {
+                    ret = s->slice_jobs[j].ret;
+                    break;
+                }
+        }
+    }
+
+    free_deferred_slices(s);
+    return ret;
+}
+
 static int decode_slice_data(HEVCContext *s, const HEVCLayerContext *l,
                              const H2645NAL *nal, GetBitContext *gb)
 {
@@ -3052,6 +3436,16 @@ static int decode_slice_data(HEVCContext *s, const HEVCLayerContext *l,
         av_log(s->avctx, AV_LOG_ERROR,
                "SCC profile is not yet implemented in hevc native decoder.\n");
         return AVERROR_PATCHWELCOME;
+    }
+
+    if (s->defer_slices) {
+        if (pps->tiles_enabled_flag) {
+            /* tiled streams keep the serial paths; nothing was deferred yet
+             * (the PPS cannot change between slices of an AU) */
+            s->defer_slices = 0;
+        } else {
+            return defer_slice_segment(s, nal - s->pkt.nals);
+        }
     }
 
     if (s->sh.dependent_slice_segment_flag) {
@@ -3498,6 +3892,7 @@ static int hevc_frame_end(HEVCContext *s, HEVCLayerContext *l)
     const AVFilmGrainParams *fgp;
     av_unused int ret;
 
+
     if (out->needs_fg) {
         av_assert0(out->frame_grain->buf[0]);
         fgp = av_film_grain_params_select(out->f);
@@ -3699,6 +4094,30 @@ static void decode_reset_recovery_point(HEVCContext *s)
     s->sei.recovery_point.has_recovery_poc = 0;
 }
 
+/**
+ * Parallel slice decoding is worthwhile (and safe) for this packet when
+ * slice threading is active, decoding is software single-layer, and the AU
+ * can contain more than one slice. Tiles are checked per-AU once the first
+ * slice header is parsed (see decode_slice_data).
+ */
+static int defer_slices_eligible(const HEVCContext *s)
+{
+    int nb_vcl = 0;
+
+    if (s->avctx->active_thread_type != FF_THREAD_SLICE ||
+        s->avctx->thread_count <= 1 || s->avctx->hwaccel)
+        return 0;
+
+    for (int i = 0; i < s->pkt.nb_nals; i++) {
+        const H2645NAL *nal = &s->pkt.nals[i];
+        if (nal->nuh_layer_id > 0)
+            return 0; /* multilayer (MV-HEVC/alpha): keep the serial paths */
+        if (nal->type < 32) /* VCL */
+            nb_vcl++;
+    }
+    return nb_vcl >= 2;
+}
+
 static int decode_nal_units(HEVCContext *s, const uint8_t *buf, int length)
 {
     int i, ret = 0;
@@ -3726,6 +4145,8 @@ static int decode_nal_units(HEVCContext *s, const uint8_t *buf, int length)
                "Error splitting the input into NAL units.\n");
         return ret;
     }
+
+    s->defer_slices = defer_slices_eligible(s);
 
     for (i = 0; i < s->pkt.nb_nals; i++) {
         if (s->pkt.nals[i].type == HEVC_NAL_EOB_NUT ||
@@ -3791,6 +4212,15 @@ static int decode_nal_units(HEVCContext *s, const uint8_t *buf, int length)
     }
 
 fail:
+    /* decode any slices deferred for parallel decoding before the frame is
+     * finalized (md5/CRC verification needs the final pixels) */
+    if (s->nb_defer_segs) {
+        int ret2 = flush_slice_jobs(s);
+        if (ret >= 0)
+            ret = ret2;
+    }
+    s->defer_slices = 0;
+
     for (int i = 0; i < FF_ARRAY_ELEMS(s->layers); i++) {
         HEVCLayerContext *l = &s->layers[i];
 
@@ -3964,6 +4394,11 @@ static av_cold int hevc_decode_free(AVCodecContext *avctx)
     for (int i = 0; i < s->nb_wpp_progress; i++)
         ff_thread_progress_destroy(&s->wpp_progress[i]);
     av_freep(&s->wpp_progress);
+
+    free_deferred_slices(s);
+    av_freep(&s->defer_segs);
+    av_freep(&s->slice_jobs);
+    s->alloc_defer_segs = s->alloc_slice_jobs = 0;
 
     av_freep(&s->sh.entry_point_offset);
     av_freep(&s->sh.offset);

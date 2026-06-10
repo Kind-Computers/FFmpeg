@@ -425,6 +425,14 @@ typedef struct HEVCLocalContext {
     const RefPicList *rpl;
     const HEVCFrame *collocated_ref;
 
+    /**
+     * Set while decoding a deferred slice job: boundary strengths on
+     * slice-crossing CTB edges must not be computed inline (the neighbor
+     * slice's tab_mvf/cbf_luma may still be in flight on another thread);
+     * they are recomputed in the filter post-pass instead.
+     */
+    uint8_t defer_cross_slice_bs;
+
     int8_t qp_y;
     int8_t curr_qp_y;
 
@@ -461,6 +469,33 @@ typedef struct HEVCLocalContext {
     // to avoid false sharing
     char padding[128];
 } HEVCLocalContext;
+
+/**
+ * One deferred slice segment of the current AU: a full snapshot of its
+ * (effective) slice header plus the location of its data. The snapshot owns
+ * sh.entry_point_offset/offset/size (stolen from HEVCContext.sh, which gets
+ * fresh arrays on the next header parse).
+ */
+typedef struct HEVCSliceSegment {
+    SliceHeader sh;
+    unsigned    nal_idx;      ///< index into HEVCContext.pkt.nals
+    int         ctb_start_ts; ///< first CTB of the segment (tile-scan addr)
+    int         ctb_end_ts;   ///< exclusive bound; the next segment's start, or the picture end
+} HEVCSliceSegment;
+
+/**
+ * One decode job: an independent slice plus its dependent slice segments
+ * (which continue the CABAC state, so they must run sequentially on the
+ * same thread).
+ */
+typedef struct HEVCSliceJob {
+    int seg_start;            ///< first segment, index into HEVCContext.defer_segs
+    int nb_segs;
+    const RefPicList *rpl;    ///< this slice's lists (cur_frame->rpl + slice_idx)
+    const HEVCFrame  *collocated_ref;
+    HEVCCABACState    cabac;  ///< private common_cabac_state target for WPP-coded slices
+    int ret;
+} HEVCSliceJob;
 
 typedef struct HEVCLayerContext {
     HEVCFrame               DPB[32];
@@ -560,6 +595,17 @@ typedef struct HEVCContext {
     unsigned            nb_wpp_progress;
 
     atomic_int wpp_err;
+
+    /**
+     * Parallel slice decoding (FF_THREAD_SLICE, software, single-layer,
+     * no tiles): slice-data decoding for the current AU is deferred into
+     * jobs and executed concurrently once all slice headers are parsed.
+     */
+    int defer_slices;       ///< this AU's slices are being collected
+    HEVCSliceSegment *defer_segs;
+    int nb_defer_segs, alloc_defer_segs;
+    HEVCSliceJob *slice_jobs;
+    int nb_slice_jobs, alloc_slice_jobs;
 
     const uint8_t *data;
 
@@ -719,6 +765,17 @@ void ff_hevc_set_qPy(HEVCLocalContext *lc,
 void ff_hevc_deblocking_boundary_strengths(HEVCLocalContext *lc, const HEVCLayerContext *l,
                                            const HEVCPPS *pps,
                                            int x0, int y0, int log2_trafo_size);
+/**
+ * Recompute boundary strengths along a slice-crossing CTB edge that was
+ * skipped during parallel slice decoding (lc->defer_cross_slice_bs).
+ * lc->sh/lc->rpl must be the header/lists of the slice on the lower/right
+ * side of the edge (the slice that would have computed them inline).
+ * Horizontal: the edge at row y0 covering x0..x0+len. Vertical: the edge at
+ * column x0 covering y0..y0+len.
+ */
+void ff_hevc_deferred_slice_bs(const HEVCLocalContext *lc, const HEVCLayerContext *l,
+                               const HEVCPPS *pps,
+                               int x0, int y0, int len, int vertical);
 int ff_hevc_cu_qp_delta_sign_flag(HEVCLocalContext *lc);
 int ff_hevc_cu_qp_delta_abs(HEVCLocalContext *lc);
 int ff_hevc_cu_chroma_qp_offset_flag(HEVCLocalContext *lc);

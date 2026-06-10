@@ -737,7 +737,7 @@ int ff_hevc_merge_idx_decode(HEVCLocalContext *lc)
     int i = GET_CABAC(MERGE_IDX_OFFSET);
 
     if (i != 0) {
-        while (i < lc->parent->sh.max_num_merge_cand-1 && get_cabac_bypass(&lc->cc))
+        while (i < lc->sh->max_num_merge_cand-1 && get_cabac_bypass(&lc->cc))
             i++;
     }
     return i;
