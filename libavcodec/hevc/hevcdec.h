@@ -412,6 +412,19 @@ typedef struct HEVCLocalContext {
      */
     HEVCCABACState *common_cabac_state;
 
+    /**
+     * Per-slice state for the slice (segment) this context is decoding:
+     * the effective slice header, the slice's reference picture lists
+     * (stored in cur_frame->rpl[slice_idx], stable for the whole AU) and
+     * its collocated TMVP reference. Slice-data decoding must read these
+     * instead of HEVCContext.sh/cur_frame->refPicList/collocated_ref,
+     * which are aliases for the most recently *parsed* slice header --
+     * a later milestone decodes multiple slices of an AU concurrently.
+     */
+    const SliceHeader *sh;
+    const RefPicList *rpl;
+    const HEVCFrame *collocated_ref;
+
     int8_t qp_y;
     int8_t curr_qp_y;
 
